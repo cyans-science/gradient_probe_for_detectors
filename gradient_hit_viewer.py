@@ -5,7 +5,11 @@ Purpose
 -------
 3D views of single events with every hit coloured by its probe gradient.
 
-  * Events are chosen by event_id (position in the validation pass) or taken
+  * One dump per run directory: --run-dir is the dump's analysis folder,
+    runs/<run>/<split>/epoch<NNN> (split = val or test), where
+    gradient_statistics.py wrote its selection.
+  * Events are chosen by event_id (position in the evaluation pass over the
+    dump's split) or taken
     from a selection written by gradient_statistics.py: per stage (layer),
     the --events-per-stage events (default 10) with the largest |z| at that
     stage, ranked within that stage only (|z| and |g| give the same order).
@@ -16,7 +20,11 @@ Purpose
     They are stored once, in the event's folder; each stage folder holds
     links named by rank to the folders of its top events.
   * events.csv from build_event_index.py (check L1 passed) gives the .djctd
-    event and the root entry of every event_id.
+    event and the root entry of every event_id. It is the one the selection
+    was joined with, else --events-csv, else the one in --run-dir or its
+    parent (the split folder, one index per split). It must be of the
+    dump's split, and every drawn event must have as many hits in it as
+    rows in the dump; otherwise the script stops.
   * The hits drawn are the .djctd hits, exactly what the model got: row k
     is hit_id k. Gradients of every stage are joined on hit_id. This
     assumes the model's Preprocessing keeps the hit order (L4).
@@ -58,6 +66,9 @@ event's gradients (before: the selection's hits).
 2026-10-23: events picked per stage (top 10 by |z|); each picked event gets
 all 6 stage videos in its folder; stage folders link to their ranked events.
 2026-10-26: mp4 by default (Keynote); missing formats made from existing videos.
+2026-12-07 (cyan.jo, Claude Opus5.5): new Results/ layout: one run directory
+per dump; events.csv from the selection or the split folder, checked against
+the dump; --dump-dir, --events-csv; split and epoch in titles and event_info.json.
 """
 from __future__ import annotations
 
@@ -92,6 +103,8 @@ except ModuleNotFoundError as error:
         f"{error}. PlotUtils lives in /work/cjo/Utils; run this script through "
         "run_gradient_hit_viewer.sh, which puts that folder on PYTHONPATH."
     ) from error
+from results_layout import (Dump, epoch_tag, find_event_index, index_problem,
+                            read_json, resolve_dump)
 # Shared with the statistics step: same stage names and the same transform.
 from gradient_statistics import (STAGE_LABELS, 
                                  discover_stages, 
@@ -248,14 +261,32 @@ def load_converted_events(root_file, converter, max_events=None):
     return df, row_splits, truth
 
 
-def read_event_index(run_dir: Path) -> pd.DataFrame:
-    """events.csv of the run, indexed by event_id. Requires check L1 passed."""
-    meta_path = run_dir / "events_meta.json"
-    with open(meta_path, encoding="utf-8") as handle:
-        status = json.load(handle)["checks"]["L1"]["status"]
+def read_event_index(events_csv: Path):
+    """(events.csv indexed by event_id, its events_meta.json). Requires check L1 passed."""
+    events_csv = Path(events_csv)
+    if not events_csv.is_file():
+        raise FileNotFoundError(
+            f"{events_csv} not found: run build_event_index.py for this split "
+            "(--out-dir <runs>/<run>/<split>) or pass --events-csv.")
+    meta_path = events_csv.with_name("events_meta.json")
+    meta = read_json(meta_path)
+    status = (meta or {}).get("checks", {}).get("L1", {}).get("status")
     if status != "passed":
         raise RuntimeError(f"Check L1 is {status!r} in {meta_path}; run build_event_index.py first.")
-    return pd.read_csv(run_dir / "events.csv").set_index("event_id", drop=False)
+    index = pd.read_csv(events_csv).set_index("event_id", drop=False)
+    return index, meta
+
+
+def check_drawn_hit_counts(gradients: dict, index: pd.DataFrame, events_csv) -> None:
+    """Rows of each drawn event in the dump == its hits in events.csv (check L1
+    for these events; catches an index of another split or file list)."""
+    bad = {e: (len(table), int(index.at[e, "n_hits"])) for e, table in gradients.items()
+           if len(table) != int(index.at[e, "n_hits"])}
+    if bad:
+        shown = ", ".join(f"{e}: {rows} rows vs {hits} hits" for e, (rows, hits)
+                          in list(bad.items())[:5])
+        raise SystemExit(f"{events_csv} does not describe this dump ({shown}). Use the "
+                         "index of the dump's split (--events-csv).")
 
 
 def find_selection(run_dir: Path, name=None):
@@ -1761,8 +1792,10 @@ def stages_to_animate(spec, picked_stages, stages, hits):
 
 
 def render_event(event_id, *, row, gradients, converter, stages, log_scale, zmax,
-                 selection, picked_ranks, args):
-    """picked_ranks: {stage: rank} for the stages this event was picked for."""
+                 selection, picked_ranks, args, dump_info=None):
+    """picked_ranks: {stage: rank} for the stages this event was picked for.
+    dump_info: run, split and epoch of the dump (results_layout.Dump.provenance)."""
+    dump_info = dump_info or {}
     out_dir = args.run_dir / "events" / event_dir_name(row)
     event_rows = (selection[selection["event_id"] == event_id]
                   if selection is not None else pd.DataFrame())
@@ -1787,6 +1820,7 @@ def render_event(event_id, *, row, gradients, converter, stages, log_scale, zmax
         "n_hits": int(row.n_hits),
         "selected_hit_ids": selected_hit_ids,
         "picked_for_stages": {s: int(r) for s, r in picked_ranks.items()},
+        "dump": {key: dump_info.get(key) for key in ("run", "split", "epoch", "per_hit")},
         "checks": {"L5": l5},
     }
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1834,7 +1868,13 @@ def render_event(event_id, *, row, gradients, converter, stages, log_scale, zmax
     if zmax is None:  # no selection: scale from this event alone
         zmax = float(max(hits[f"z_{s}"].abs().max() for s in stages)) or 1.0
     labels = {s: STAGE_LABELS.get(s, s) for s in stages}
-    title = f"Event {event_id} ({Path(row.root_file).stem}, entry {int(row.entry)})"
+    # Which dump: event_id counts within its split, and each epoch has its own gradients.
+    dump_label = " ".join(str(x) for x in (
+        dump_info.get("split"),
+        epoch_tag(dump_info["epoch"]) if dump_info.get("epoch") is not None else None)
+        if x)
+    title = (f"Event {event_id}{', ' + dump_label if dump_label else ''} "
+             f"({Path(row.root_file).stem}, entry {int(row.entry)})")
     scale_tex = latex_scientific(log_scale)
 
     # One full turn at --rotation-speed degrees per second, played at --fps.
@@ -1909,20 +1949,44 @@ def run(args):
             "which the container sees) with\n"
             "  apptainer exec /ceph/cjo/containers/plotting.sif pip install --user imageio-ffmpeg\n"
             "or leave mp4 out: --formats webp")
-    index = read_event_index(args.run_dir)
     selection, selection_meta = find_selection(args.run_dir, args.selection)
 
+    dump, joined_index = None, None
     if selection_meta is not None:
         stage_files = {s["key"]: Path(s["file"]) for s in selection_meta["stages"]}
         log_scale = selection_meta["transform"]["scale"]
         zmax = max(selection_meta["colour_scale"]["abs_z_p999"].values())
         beta_file = selection_meta.get("beta_file")
-    elif args.probe_dir is not None:
-        stage_files = discover_stages(args.probe_dir)
+        dump_info = selection_meta.get("dump") or {}
+        if dump_info.get("per_hit") and Path(dump_info["per_hit"]).is_dir():
+            dump = Dump(dump_info["per_hit"])
+        event_index = selection_meta.get("event_index") or {}
+        if event_index.get("joined"):
+            joined_index = event_index["path"]
+    elif args.dump_dir is not None:
+        dump = resolve_dump(args.dump_dir)
+        stage_files = discover_stages(dump.grad_dir)
         log_scale, zmax = args.log_scale, None
-        beta_file = find_dump_file(args.probe_dir, "beta.csv")
+        beta_file = dump.beta_file or find_dump_file(dump.grad_dir, "beta.csv")
+        dump_info = dump.provenance()
     else:
-        raise ValueError("No selection in the run directory: pass --probe-dir.")
+        raise ValueError("No selection in the run directory: pass --dump-dir.")
+
+    # The index the selection was joined with, unless another one is asked for.
+    events_csv = (args.events_csv or (Path(joined_index) if joined_index else None)
+                  or find_event_index(args.run_dir))
+    index, events_meta = read_event_index(events_csv)
+    print(f"Dump: {dump_info.get('per_hit') or dump_info.get('_path')} "
+          f"(split {dump_info.get('split')}, epoch {dump_info.get('epoch')})\n"
+          f"Index: {events_csv}")
+    problem = index_problem(events_meta, dump)
+    built_split = ((events_meta or {}).get("evaluated_files") or {}).get("split")
+    if problem is None and dump is None and dump_info.get("split") and built_split \
+            and built_split != dump_info["split"]:
+        problem = (f"the index was built for the {built_split} split, the selection "
+                   f"is from the {dump_info['split']} split")
+    if problem is not None:
+        raise SystemExit(f"{events_csv}: {problem}.")
     
     if args.zmax is not None:
         zmax = args.zmax
@@ -1972,13 +2036,15 @@ def run(args):
     if beta_file is not None:
         per_hit_files["beta"] = Path(beta_file)   # read like a stage, not drawn as one
     gradients = read_event_gradients(per_hit_files, event_ids)
+    check_drawn_hit_counts(gradients, index, events_csv)
     converter = load_converter(args.converter)
 
     for event_id in event_ids:
         render_event(event_id, row=index.loc[event_id], gradients=gradients,
                      converter=converter, stages=stages, log_scale=log_scale,
                      zmax=zmax, selection=selection,
-                     picked_ranks=picked_ranks.get(event_id, {}), args=args)
+                     picked_ranks=picked_ranks.get(event_id, {}), args=args,
+                     dump_info=dump_info)
 
 
 def parse_args(argv=None):
@@ -1986,7 +2052,11 @@ def parse_args(argv=None):
         description="3D event views coloured by per-hit probe gradients.",
     )
     parser.add_argument("--run-dir", required=True, type=Path,
-                        help="run directory with events.csv and selections/")
+                        help="analysis folder of one dump with selections/, e.g. "
+                             "/ceph/cjo/GradientProbe/runs/<run>/<split>/epoch<NNN>")
+    parser.add_argument("--events-csv", type=Path, default=None,
+                        help="build_event_index.py output (default: the one the selection "
+                             "was joined with, else events.csv in --run-dir or its parent)")
     parser.add_argument("--selection", default=None,
                         help="selection name under selections/ (default: the only one)")
     parser.add_argument("--event-id", type=int, nargs="+", default=None,
@@ -2016,8 +2086,9 @@ def parse_args(argv=None):
                         help="redo outputs that already exist (default: skip them)")
     parser.add_argument("--zmax", type=float, default=None,
                         help="colour scale limit in z (default: from selection_meta.json)")
-    parser.add_argument("--probe-dir", type=Path, default=None,
-                        help="probe CSV directory, only needed without a selection")
+    parser.add_argument("--dump-dir", "--probe-dir", dest="dump_dir", type=Path, default=None,
+                        help="per-hit dump (Results/eval/<split>/epoch<NNN>/per_hit or its "
+                             "grad/ folder), only needed without a selection")
     parser.add_argument("--log-scale", type=float, default=1e-8,
                         help="signed_log10 scale, only used without a selection")
     parser.add_argument("--converter", type=Path, default=DEFAULT_CONVERTER,

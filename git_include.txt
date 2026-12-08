@@ -14,3 +14,4 @@ diagnostics/argmax_position.py
 diagnostics/run_argmax_position.sh
 beta_statistics.py
 run_beta_statistics.sh
+results_layout.py

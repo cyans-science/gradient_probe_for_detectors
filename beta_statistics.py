@@ -63,14 +63,15 @@ with each of them:
     what the transform hides: how strongly g piles up near zero, and how
     the gradient scale differs between stages.
 
-Inputs: the stage CSVs in --probe-dir and the beta CSV of the same dump
-(--beta-file; without it, beta.csv in --probe-dir or its parent, as in
-gradient_statistics.py). Rows of the beta CSV must align with the stage CSVs.
+Inputs: one dump, --dump-dir Results/eval/<split>/epoch<NNN>/per_hit (or
+--probe-dir, its grad/ folder): its stage CSVs and its beta.csv (or
+--beta-file). Rows of the beta CSV must align with the stage CSVs.
 Because all CSVs have the same rows, a hit is one row position at every
 stage; zone tracking needs nothing else (no events.csv).
 
-Outputs (in --out-dir/beta, --out-dir = the run directory)
-----------------------------------------------------------
+Outputs (in --out-dir/beta, --out-dir = the dump's analysis folder
+runs/<run>/<split>/epoch<NNN>)
+---------------------------------------------------------------------
 beta_histogram.{png,pdf}
 z_vs_beta.{png,pdf}                         all stages, one scatter panel each
 z_vs_beta/<i>_<stage>.{png,pdf}             one figure per stage, i = network order
@@ -129,6 +130,8 @@ z_vs_beta_zones_boxes.csv. Each count line in its zone's colour
 listed in every box, each line labelled by its origin (ORIGIN_LABEL).
 Then zones that can never reach a box (no beta overlap, always 0) are
 left out of its text and of the CSV again.
+cyan.jo, Claude Opus5.5, 2026-12-07: new Results/ layout: --dump-dir; the
+dump's run, split and epoch in beta_meta.json.
 """
 from __future__ import annotations
 
@@ -154,13 +157,13 @@ except ModuleNotFoundError as error:
         f"{error}. PlotUtils and ExternalFunctions live in /work/cjo/Utils; run this "
         "script through run_beta_statistics.sh, which puts that folder on PYTHONPATH."
     ) from error
+from results_layout import resolve_dump
 # Shared with the statistics step: same stage discovery, checks and transform.
 from gradient_statistics import (STAGE_LABELS,
                                  check_aligned,
                                  discover_stages,
                                  find_dump_file,
                                  latex_scientific,
-                                 read_dump_meta,
                                  read_probe_file,
                                  signed_log10)
 
@@ -926,8 +929,10 @@ def density_meta(counts, x_edges, beta_edges, *, n_points, linear_counts) -> dic
 # Driver
 # -----------------------------------------------------------------------------
 def run(args):
-    stage_files = discover_stages(args.probe_dir, only=args.stages)
-    dump_meta = read_dump_meta(args.probe_dir)
+    dump = resolve_dump(args.dump_dir)
+    probe_dir = dump.grad_dir
+    print(f"Dump: {dump.per_hit} ({dump.label or 'no split recorded'})")
+    stage_files = discover_stages(probe_dir, only=args.stages)
     print("Stages:", ", ".join(f"{k} ({p.name})" for k, p in stage_files.items()))
 
     if args.beta_file is not None:
@@ -935,10 +940,10 @@ def run(args):
         if not beta_file.is_file():
             raise FileNotFoundError(f"--beta-file {beta_file} not found")
     else:
-        beta_file = find_dump_file(args.probe_dir, "beta.csv")
+        beta_file = dump.beta_file or find_dump_file(probe_dir, "beta.csv")
         if beta_file is None:
             raise FileNotFoundError(
-                f"No beta.csv in {args.probe_dir} or its parent; pass --beta-file.")
+                f"No beta.csv in {dump.per_hit} or {probe_dir}; pass --beta-file.")
 
     # Zone settings are checked before the (slow) reading.
     check_zones(ZONES)
@@ -1162,7 +1167,7 @@ def run(args):
     meta = {
         "script": Path(__file__).name,
         "created": datetime.now().isoformat(timespec="seconds"),
-        "probe_dir": str(args.probe_dir),
+        "probe_dir": str(probe_dir),
         "beta_file": str(beta_file),
         "stages": [{"key": s, "label": labels[s], "file": str(stage_files[s])}
                    for s in stage_frames],
@@ -1177,10 +1182,8 @@ def run(args):
         "transform": {"name": "signed_log10",
                       "formula": "z = sign(g) * log10(1 + |g| / scale)",
                       "scale": args.log_scale},
-        "dump": ({k: dump_meta.get(k) for k in
-                  ("_path", "checkpoint", "epoch", "val_loss_at_selection",
-                   "bn_frozen", "locations")}
-                 if dump_meta else None),
+        # Which dump (run, split, epoch) the figures show.
+        "dump": dump.provenance(),
     }
     with open(out_dir / "beta_meta.json", "w", encoding="utf-8") as handle:
         json.dump(meta, handle, indent=2)
@@ -1190,13 +1193,17 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(
         description="beta histogram and (z, beta) scatter per probe stage for one run.",
     )
-    parser.add_argument("--probe-dir", required=True, type=Path,
-                        help="directory with one CSV per probe stage (beta.csv there or in its parent)")
+    # One option under two names: the last one given wins, as for any option.
+    parser.add_argument("--dump-dir", "--probe-dir", dest="dump_dir", required=True,
+                        type=Path,
+                        help="per-hit dump: Results/eval/<split>/epoch<NNN>/per_hit, its "
+                             "grad/ folder or its epoch folder")
     parser.add_argument("--beta-file", type=Path, default=None,
                         help="per-hit beta CSV (event_id,hit_id,value) of the same dump "
-                             "(default: beta.csv in --probe-dir or its parent)")
+                             "(default: the dump's beta.csv)")
     parser.add_argument("--out-dir", required=True, type=Path,
-                        help="run directory on /ceph, e.g. /ceph/cjo/GradientProbe/runs/<run>")
+                        help="analysis folder of this dump on /ceph, e.g. "
+                             "/ceph/cjo/GradientProbe/runs/<run>/<split>/epoch<NNN>")
     parser.add_argument("--stages", nargs="+", default=None,
                         help="probe locations to plot, e.g. post_initial post_gn1 post_gn2 "
                              "post_gn3 post_gn4 post_output_head (default: every stage)")

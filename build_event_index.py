@@ -6,15 +6,30 @@ Purpose
 -------
 Rebuild, after training, which event each probe `event_id` refers to.
 
-fisher_val_loop numbers events in the order the validation loader delivers
-them and keeps no other identifier. That order is fixed by djcdata:
+fisher_val_loop numbers events in the order the loader of the evaluated
+split (val or test) delivers them and keeps no other identifier. That
+order is fixed by djcdata:
 
-  * the validation set is the last `val_fraction` of the .djcdc sample list
-    (DataCollection.split), read unshuffled, file after file;
+  * the split's files are read unshuffled, file after file, in the order
+    of the .djcdc sample list;
   * batches are filled greedily up to `batch_size` elements and run across
     file boundaries;
   * an event with more elements than `batch_size` gets a batch of its own,
     which is skipped, so it never receives an event_id.
+
+Which files, and the batch size, come from the dump (--dump-dir, the
+Results/eval/<split>/epoch<NNN>/per_hit folder; see results_layout.py):
+Results/eval/<split>/meta.json, else Results/run/samples.json. Only a dump
+with neither (runs before 2026-12-07, e.g. the validation dump of 20261126)
+replays the split rule: val = last --val-fraction of the files left after
+the last --test-fraction (default 0 for val, as those runs had no test
+split). The hash of the .djcdc sample list must match the recorded one.
+
+The index depends only on the split's files and the batch size, not on
+the epoch, so one events.csv serves every epoch of a split: --out-dir is
+the split folder (runs/<run>/<split>). If it already holds an index for the
+same files and batch size, only check L1 is run for the given dump and
+recorded (--overwrite rebuilds).
 
 This script replays that order from the .djcdc and the .djctd files
 (read-only) and writes one row per event_id:
@@ -29,9 +44,12 @@ rule, not observed. `n_hits` and `energy_sum` are taken from the .djctd.
 
 Checks
 ------
-L1  Hits per event_id from this index == rows per event_id in a probe CSV.
+L1  Hits per event_id from this index == rows per event_id in a probe CSV,
+    and the number of events == n_events in the dump's meta.json.
     Validates the whole event_id -> (djctd_file, local_idx) mapping.
-L3  local_idx -> root entry, per validation file. Needs uproot; skipped if
+    Every dump checked against the index is listed in events_meta.json
+    ("l1_by_dump"); "checks"/"L1" is the latest.
+L3  local_idx -> root entry, per evaluated file. Needs uproot; skipped if
     unavailable.
       * same number of events in the .djctd and the root tree:
         entry = local_idx ("identity");
@@ -45,10 +63,11 @@ L3  local_idx -> root entry, per validation file. Needs uproot; skipped if
         are listed in events_meta.json.
     Files that fail get entry = -1.
 
-Outputs (in --out-dir)
-----------------------
+Outputs (in --out-dir, the split folder runs/<run>/<split>)
+------------------------------------------------------------
 events.csv          the index
-events_meta.json    inputs, versions, skipped events, check results
+events_meta.json    inputs, split and its files, dump, versions, skipped
+                    events, check results
 
 Nothing in djcdata, e2ereco or the .djcdc/.djctd files is modified.
 If djcdata prints "wrong dataCollection format", the stored dataclass could
@@ -58,6 +77,9 @@ Exit code is 1 if any check failed, 0 otherwise (skipped checks included).
 
 cyan.jo, 2026-10-21
 with Claude (Anthropic)
+2026-12-07 (cyan.jo, Claude Opus5.5): new Results/ layout; files and batch
+size from the dump's records (val or test) instead of replaying val = last
+20 %; one index per split, reused for its other epochs.
 """
 from __future__ import annotations
 
@@ -69,6 +91,10 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+
+from results_layout import (DEFAULT_BATCH_SIZE, SPLIT_RULE, TEST_FRACTION,
+                            VAL_FRACTION, check_hit_counts, read_json,
+                            replay_split, resolve_dump, sample_list_sha256)
 
 INDEX_COLUMNS = [
     "event_id", "djctd_file", "local_idx", "root_file", "entry",
@@ -86,13 +112,31 @@ def parse_args(argv=None):
     parser.add_argument("--root-dir", required=True, type=Path,
                         help="directory holding the source .root files")
     parser.add_argument("--out-dir", required=True, type=Path,
-                        help="run directory for events.csv and events_meta.json")
+                        help="split folder for events.csv and events_meta.json, "
+                             "e.g. /ceph/cjo/GradientProbe/runs/<run>/<split>")
+    parser.add_argument("--dump-dir", type=Path, default=None,
+                        help="per-hit dump, Results/eval/<split>/epoch<NNN>/per_hit (or its "
+                             "grad/ or epoch folder): gives the split, its files, the batch "
+                             "size and the CSV for check L1")
     parser.add_argument("--probe-csv", type=Path, default=None,
-                        help="any one stage CSV (event_id,hit_id,value), for check L1")
-    parser.add_argument("--val-fraction", type=float, default=0.2,
-                        help="split_fraction given to train_loader.split() (default 0.2)")
-    parser.add_argument("--batch-size", type=int, default=10_000,
-                        help="DJCDataLoader batch_size used in training (default 10000)")
+                        help="any one stage CSV (event_id,hit_id,value), for check L1 "
+                             "(default: the first stage CSV of --dump-dir)")
+    parser.add_argument("--split", choices=("val", "test"), default=None,
+                        help="evaluated split, only needed without --dump-dir "
+                             "(default: the dump's split, else val)")
+    parser.add_argument("--val-fraction", type=float, default=None,
+                        help=f"only when nothing records the files: replay with this "
+                             f"fraction (default {VAL_FRACTION})")
+    parser.add_argument("--test-fraction", type=float, default=None,
+                        help=f"only when nothing records the files: replay with this "
+                             f"fraction (default {TEST_FRACTION} for --split test, 0 for "
+                             "val = runs without a test split)")
+    parser.add_argument("--batch-size", type=int, default=None,
+                        help=f"batch size of the evaluation pass (default: as recorded "
+                             f"with the dump, else {DEFAULT_BATCH_SIZE}); must match the "
+                             "record if given")
+    parser.add_argument("--overwrite", action="store_true",
+                        help="rebuild the index even if --out-dir has one for the same files")
     parser.add_argument("--feature-array", default="recHitFeatures",
                         help="ragged feature array holding one row per hit")
     parser.add_argument("--energy-column", type=int, default=0,
@@ -114,23 +158,94 @@ def parse_args(argv=None):
 # -----------------------------------------------------------------------------
 # Reading the DJC side (read-only)
 # -----------------------------------------------------------------------------
-def load_validation_collection(djcdc: Path, val_fraction: float):
-    """Return (validation DataCollection, number of samples before the split,
-    {sample: source root file recorded at conversion}).
+def load_collection(djcdc: Path):
+    """Return (DataCollection, {sample: source root file recorded at conversion}).
 
-    Uses djcdata's own split with the same argument as DJCDataLoader.split(),
-    so the validation file list and order match the training run.
-    DataCollection.split() always empties the source list (it compares it
-    with the already shortened sample list), so it is read before splitting.
+    The whole collection: the evaluated files are picked from it by name
+    (files_to_index), and getSamplePath gives their paths. It is never
+    split here, so its source list stays intact.
     """
     from djcdata import DataCollection
 
     collection = DataCollection(str(djcdc))
-    n_total = len(collection.samples)
     sources = (dict(zip(collection.samples, collection.sourceList))
-               if len(collection.sourceList) == n_total else {})
-    validation = collection.split(1. - val_fraction)
-    return validation, n_total, sources
+               if len(collection.sourceList) == len(collection.samples) else {})
+    return collection, sources
+
+
+def files_to_index(dump, all_samples: list, args) -> dict:
+    """Files of the evaluation pass, in order, with the batch size.
+
+    As recorded with the dump (results_layout.Dump.evaluated_files), else
+    the split rule replayed on the .djcdc sample list. Returns split, files,
+    batch_size, samples_sha256, test_fraction, val_fraction, source.
+    """
+    samples_sha256 = sample_list_sha256(all_samples)
+    recorded = dump.evaluated_files() if dump is not None else None
+
+    if recorded is not None:
+        if args.split is not None and args.split != recorded["split"]:
+            raise SystemExit(f"--split {args.split}, but the dump is from the "
+                             f"{recorded['split']} split.")
+        if recorded["samples_sha256"] and recorded["samples_sha256"] != samples_sha256:
+            raise SystemExit(
+                f"--djcdc {args.djcdc} lists other samples (or another order) than the "
+                f"run used ({recorded['source']}): give the .djcdc it was trained on.")
+        known = set(all_samples)
+        missing = [f for f in recorded["files"] if f not in known]
+        if missing:
+            raise SystemExit(f"{len(missing)} {recorded['split']} files of "
+                             f"{recorded['source']} are not in {args.djcdc}: {missing[:5]}")
+        ignored = [name for name in ("val_fraction", "test_fraction")
+                   if getattr(args, name) is not None]
+        if ignored:
+            print(f"NOTE: --{', --'.join(n.replace('_', '-') for n in ignored)} ignored: "
+                  f"the files are recorded in {recorded['source']}.")
+        batch_size = recorded["batch_size"]
+        if batch_size is not None and args.batch_size is not None \
+                and int(batch_size) != args.batch_size:
+            raise SystemExit(f"--batch-size {args.batch_size}, but the dump was made with "
+                             f"batch size {batch_size} ({recorded['source']}).")
+        if batch_size is None:
+            batch_size = args.batch_size or DEFAULT_BATCH_SIZE
+            print(f"NOTE: {recorded['source']} records no batch size; using {batch_size}.")
+        return {**recorded, "batch_size": int(batch_size),
+                "samples_sha256": samples_sha256}
+
+    split = args.split or (dump.split if dump is not None else None) or "val"
+    test_fraction = (args.test_fraction if args.test_fraction is not None
+                     else (TEST_FRACTION if split == "test" else 0.0))
+    val_fraction = args.val_fraction if args.val_fraction is not None else VAL_FRACTION
+    if split == "test" and test_fraction <= 0:
+        raise SystemExit("--split test needs --test-fraction > 0.")
+    files = replay_split(all_samples, test_fraction, val_fraction)[split]
+    print(f"NOTE: nothing records the {split} files of this dump; replaying the split "
+          f"rule (test_fraction {test_fraction}, val_fraction {val_fraction}).")
+    return {
+        "split": split,
+        "files": files,
+        "batch_size": args.batch_size or DEFAULT_BATCH_SIZE,
+        "samples_sha256": samples_sha256,
+        "test_fraction": test_fraction,
+        "val_fraction": val_fraction,
+        "source": f"replayed: {SPLIT_RULE}",
+    }
+
+
+def reusable_index(meta: dict | None, wanted: dict, index_path: Path) -> str | None:
+    """Why the index in --out-dir can serve `wanted`, or None if it must be built.
+
+    Same split, files (in order), batch size and sample-list hash, and its
+    check L3 did not fail.
+    """
+    if meta is None or not index_path.is_file():
+        return None
+    built = meta.get("evaluated_files") or {}
+    same = all(built.get(key) == wanted[key]
+               for key in ("split", "files", "batch_size", "samples_sha256"))
+    if not same or meta.get("checks", {}).get("L3", {}).get("status") == "failed":
+        return None
+    return f"built {meta.get('created')} for the same {wanted['split']} files and batch size"
 
 
 def read_djctd(path: Path, feature_array: str, energy_column: int,
@@ -200,11 +315,11 @@ def read_djctd(path: Path, feature_array: str, energy_column: int,
 
 
 # -----------------------------------------------------------------------------
-# Replaying the validation order
+# Replaying the evaluation order
 # -----------------------------------------------------------------------------
 def emulate_batches(n_elements, limit: int, squared_limit: bool = False,
                     skip_large: bool = True):
-    """Batches of the validation stream as (first_event, stop_event, used).
+    """Batches of the evaluation stream as (first_event, stop_event, used).
 
     Line-by-line port of djcdata simpleArrayBase::priv_getSplitIndices,
     applied to the whole stream as trainDataGenerator does. `used` is False
@@ -245,14 +360,14 @@ def emulate_batches(n_elements, limit: int, squared_limit: bool = False,
 
 
 def build_index(files: list, batch_size: int, squared_limit: bool):
-    """Assign event_ids in validation order. Returns (index, skipped, n_batches)."""
+    """Assign event_ids in pass order. Returns (index, skipped, n_batches)."""
     file_of = np.concatenate([np.full(f["n_events"], i) for i, f in enumerate(files)])
     local_of = np.concatenate([np.arange(f["n_events"]) for f in files])
     n_hits = np.concatenate([f["n_hits"] for f in files])
     energy_sum = np.concatenate([f["energy_sum"] for f in files])
     n_elements = np.concatenate([f["n_elements"] for f in files])
     if n_elements.size == 0:
-        raise RuntimeError("The validation files contain no events.")
+        raise RuntimeError("The evaluated files contain no events.")
 
     rows, skipped = [], []
     event_id = batch_idx = 0
@@ -281,50 +396,34 @@ def build_index(files: list, batch_size: int, squared_limit: bool):
 # -----------------------------------------------------------------------------
 # Checks
 # -----------------------------------------------------------------------------
-def check_l1(index: pd.DataFrame, probe_csv) -> dict:
-    """Hits per event_id in the index == rows per event_id in the probe CSV."""
+def check_l1(index: pd.DataFrame, probe_csv, dump=None) -> dict:
+    """Hits per event_id in the index == rows per event_id in the probe CSV,
+    and the index's event count == n_events of the dump (if it records it)."""
     if probe_csv is None:
-        return {"status": "skipped", "reason": "no --probe-csv given"}
+        return {"status": "skipped", "reason": "no --probe-csv or --dump-dir given"}
 
     event_ids = pd.read_csv(probe_csv, usecols=["event_id"])["event_id"].to_numpy(np.int64)
-    expected = index["n_hits"].to_numpy()
-    result = {
-        "probe_csv": str(probe_csv),
-        "probe_rows": int(event_ids.size),
-        "index_events": int(expected.size),
-    }
-    if event_ids.size == 0:
-        return {**result, "status": "failed", "reason": "probe CSV has no rows"}
-    if event_ids.min() < 0:
-        return {**result, "status": "failed", "reason": "negative event_id in probe CSV"}
+    n_events = (dump.meta or {}).get("n_events") if dump is not None else None
+    result = check_hit_counts(index["n_hits"].to_numpy(), event_ids, n_events)
+    result = {"probe_csv": str(probe_csv), **result}
+    if dump is not None:
+        result["dump"] = {"per_hit": str(dump.per_hit), "split": dump.split,
+                          "epoch": dump.epoch}
 
-    observed = np.bincount(event_ids, minlength=expected.size)
-    if observed.size > expected.size:
-        return {
-            **result, "status": "failed",
-            "reason": (f"probe CSV reaches event_id {int(event_ids.max())}, "
-                       f"the index has only {expected.size} events"),
-        }
-
-    bad = np.flatnonzero(observed != expected)
-    if bad.size == 0:
-        return {**result, "status": "passed"}
-
-    return {
-        **result,
-        "status": "failed",
-        "reason": f"{bad.size} event_ids differ in hit count",
-        "first_mismatches": [
+    mismatched = result.pop("mismatched_event_ids", [])
+    if mismatched:
+        result["first_mismatches"] = [
             {
-                "event_id": int(i),
-                "index_hits": int(expected[i]),
-                "probe_rows": int(observed[i]),
+                "event_id": i,
+                "index_hits": int(index.at[i, "n_hits"]),
+                "probe_rows": rows,
                 "djctd_file": index.at[i, "djctd_file"],
                 "local_idx": int(index.at[i, "local_idx"]),
             }
-            for i in bad[:MAX_REPORTED_MISMATCHES]
-        ],
-    }
+            for i, rows in zip(mismatched, result.pop("dump_rows"))
+        ][:MAX_REPORTED_MISMATCHES]
+        result.pop("index_hits", None)
+    return result
 
 
 def load_converter(path):
@@ -408,7 +507,7 @@ def align_entries(source: dict, converted: list, min_overlap=0.99, window=200):
 
 def check_l3(index: pd.DataFrame, files: list, tree: str, converter=None,
              min_overlap=0.99) -> dict:
-    """Root entry of every .djctd event, per validation file."""
+    """Root entry of every .djctd event, per evaluated file."""
     try:
         import uproot
     except ImportError:
@@ -487,79 +586,7 @@ def djcdata_version():
         return None
 
 
-def main(argv=None) -> int:
-    args = parse_args(argv)
-    import djcdata
-
-    validation, n_total, recorded_sources = load_validation_collection(
-        args.djcdc, args.val_fraction)
-    squared_limit = bool(getattr(validation, "batch_uses_sum_of_squares", False))
-    print(f"{len(validation.samples)} of {n_total} samples are validation files.")
-
-    warnings, files = [], []
-    for sample in validation.samples:
-        source = recorded_sources.get(sample)
-        djctd_file = Path(validation.getSamplePath(sample)).resolve()
-        stem = Path(sample).stem
-        root_file = args.root_dir / (stem + args.root_suffix)
-
-        if source is not None and Path(source).stem != stem:
-            warnings.append(f"{sample}: .djcdc source list names {source}")
-        if not root_file.is_file():
-            warnings.append(f"root file not found: {root_file}")
-
-        print(f"  reading {djctd_file.name}")
-        counts = read_djctd(djctd_file, args.feature_array, args.energy_column,
-                            args.xyz_columns)
-        files.append({
-            "djctd_file": str(djctd_file),
-            "root_file": str(root_file),
-            "source": source,
-            **counts,
-        })
-
-    index, skipped, n_batches = build_index(files, args.batch_size, squared_limit)
-    converter = load_converter(args.converter) if args.converter is not None else None
-    checks = {
-        "L1": check_l1(index, args.probe_csv),
-        "L3": check_l3(index, files, args.root_tree, converter, args.min_overlap),
-    }
-
-    args.out_dir.mkdir(parents=True, exist_ok=True)
-    index_path = args.out_dir / "events.csv"
-    meta_path = args.out_dir / "events_meta.json"
-    index.to_csv(index_path, index=False)
-
-    meta = {
-        "script": Path(__file__).name,
-        "created": datetime.now().isoformat(timespec="seconds"),
-        "inputs": {key: (str(value) if value is not None else None)
-                   for key, value in vars(args).items()},
-        "djcdata": {"module": djcdata.__file__, "version": djcdata_version()},
-        "n_samples_total": n_total,
-        "validation_files": [
-            {"djctd_file": f["djctd_file"], "root_file": f["root_file"],
-             "source": f["source"], "n_events": f["n_events"],
-             "n_rowsplit_groups": f["n_rowsplit_groups"]}
-            for f in files
-        ],
-        "squared_elements_limit": squared_limit,
-        "n_stream_events": int(sum(f["n_events"] for f in files)),
-        "n_event_ids": int(len(index)),
-        "n_batches": n_batches,
-        "n_skipped_events": len(skipped),
-        "skipped_events": skipped,
-        "emulated_columns": ["batch_idx", "n_events_in_batch"],
-        "warnings": warnings,
-        "checks": checks,
-    }
-    with open(meta_path, "w", encoding="utf-8") as handle:
-        json.dump(meta, handle, indent=2)
-
-    print(f"\n{len(index)} event_ids in {n_batches} batches; "
-          f"{len(skipped)} events skipped as larger than the batch size.")
-    for message in warnings:
-        print(f"WARNING: {message}")
+def print_checks(checks: dict) -> None:
     for name, check in checks.items():
         line = f"{name}: {check['status']}"
         if "reason" in check:
@@ -581,6 +608,121 @@ def main(argv=None) -> int:
             if "reason" in record:
                 line += f" -- {record['reason']}"
             print(line)
+
+
+def record_l1(meta: dict, l1: dict, dump) -> None:
+    """Latest L1 into checks, and every dump checked into l1_by_dump."""
+    meta.setdefault("checks", {})["L1"] = l1
+    if dump is not None:
+        meta.setdefault("l1_by_dump", {})[str(dump.per_hit)] = {
+            "split": dump.split, "epoch": dump.epoch, "status": l1["status"],
+            "checked": datetime.now().isoformat(timespec="seconds"),
+        }
+
+
+def main(argv=None) -> int:
+    args = parse_args(argv)
+    import djcdata
+
+    dump = resolve_dump(args.dump_dir)
+    probe_csv = args.probe_csv
+    if probe_csv is None and dump is not None:
+        stage_csvs = [p for p in dump.stage_csvs() if p.stem != "beta"]
+        probe_csv = stage_csvs[0] if stage_csvs else None
+    if dump is not None:
+        print(f"Dump: {dump.per_hit} ({dump.label or 'no split recorded'})")
+
+    collection, recorded_sources = load_collection(args.djcdc)
+    all_samples = list(collection.samples)
+    squared_limit = bool(getattr(collection, "batch_uses_sum_of_squares", False))
+    wanted = files_to_index(dump, all_samples, args)
+    print(f"{len(wanted['files'])} of {len(all_samples)} samples are {wanted['split']} "
+          f"files (from {wanted['source']}); batch size {wanted['batch_size']}.")
+
+    index_path = args.out_dir / "events.csv"
+    meta_path = args.out_dir / "events_meta.json"
+    previous = read_json(meta_path)
+    reason = None if args.overwrite else reusable_index(previous, wanted, index_path)
+    if reason is not None:
+        # Same files and batch size: the same event_ids. Only this dump is checked.
+        print(f"Reusing {index_path} ({reason}); --overwrite rebuilds it.")
+        index = pd.read_csv(index_path).sort_values("event_id", ignore_index=True)
+        l1 = check_l1(index, probe_csv, dump)
+        record_l1(previous, l1, dump)
+        with open(meta_path, "w", encoding="utf-8") as handle:
+            json.dump(previous, handle, indent=2)
+        print_checks({"L1": l1})
+        print(f"\nUpdated {meta_path}")
+        return 1 if l1["status"] == "failed" else 0
+
+    warnings, files = [], []
+    for sample in wanted["files"]:
+        source = recorded_sources.get(sample)
+        djctd_file = Path(collection.getSamplePath(sample)).resolve()
+        stem = Path(sample).stem
+        root_file = args.root_dir / (stem + args.root_suffix)
+
+        if source is not None and Path(source).stem != stem:
+            warnings.append(f"{sample}: .djcdc source list names {source}")
+        if not root_file.is_file():
+            warnings.append(f"root file not found: {root_file}")
+
+        print(f"  reading {djctd_file.name}")
+        counts = read_djctd(djctd_file, args.feature_array, args.energy_column,
+                            args.xyz_columns)
+        files.append({
+            "djctd_file": str(djctd_file),
+            "root_file": str(root_file),
+            "source": source,
+            **counts,
+        })
+
+    index, skipped, n_batches = build_index(files, wanted["batch_size"], squared_limit)
+    converter = load_converter(args.converter) if args.converter is not None else None
+    checks = {
+        "L1": check_l1(index, probe_csv, dump),
+        "L3": check_l3(index, files, args.root_tree, converter, args.min_overlap),
+    }
+
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+    index.to_csv(index_path, index=False)
+
+    meta = {
+        "script": Path(__file__).name,
+        "created": datetime.now().isoformat(timespec="seconds"),
+        "inputs": {key: (str(value) if value is not None else None)
+                   for key, value in vars(args).items()},
+        "djcdata": {"module": djcdata.__file__, "version": djcdata_version()},
+        "n_samples_total": len(all_samples),
+        # What the index is valid for: event_id = position in the pass over
+        # these files with this batch size, at any epoch.
+        "evaluated_files": wanted,
+        "dump": dump.provenance() if dump is not None else None,
+        "split_files": [
+            {"djctd_file": f["djctd_file"], "root_file": f["root_file"],
+             "source": f["source"], "n_events": f["n_events"],
+             "n_rowsplit_groups": f["n_rowsplit_groups"]}
+            for f in files
+        ],
+        "squared_elements_limit": squared_limit,
+        "n_stream_events": int(sum(f["n_events"] for f in files)),
+        "n_event_ids": int(len(index)),
+        "n_batches": n_batches,
+        "n_skipped_events": len(skipped),
+        "skipped_events": skipped,
+        "emulated_columns": ["batch_idx", "n_events_in_batch"],
+        "warnings": warnings,
+        "checks": checks,
+    }
+    record_l1(meta, checks["L1"], dump)
+    with open(meta_path, "w", encoding="utf-8") as handle:
+        json.dump(meta, handle, indent=2)
+
+    print(f"\n{len(index)} event_ids in {n_batches} batches; "
+          f"{len(skipped)} events skipped as larger than the batch size.")
+    for message in warnings:
+        print(f"WARNING: {message}")
+    print_checks(checks)
     print(f"\nWrote {index_path}\nWrote {meta_path}")
 
     return 1 if any(c["status"] == "failed" for c in checks.values()) else 0

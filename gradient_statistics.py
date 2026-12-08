@@ -5,19 +5,25 @@ Purpose
 -------
 Distribution and selection of the per-hit probe gradients of one run.
 
-  * Reads every stage CSV (event_id,hit_id,value) in --probe-dir. Stage names
-    come from the file names, ordered from input to output head.
+  * Reads every stage CSV (event_id,hit_id,value) of one dump: --dump-dir
+    Results/eval/<split>/epoch<NNN>/per_hit (or --probe-dir, its grad/
+    folder). Stage names come from the file names, ordered from input to
+    output head.
   * Checks that all stages list the same hits in the same order.
   * Plots the signed-log10 gradient distributions of all stages (overlay).
   * Selects hits: per stage, the hit with the largest |gradient| of each
     event, then the top-n events; kept if in the top-n of >= min_stages
     stages. Plots how the selected hits evolve across stages.
   * Writes selection.csv, the hand-off to gradient_hit_viewer.py. If an
-    events.csv from build_event_index.py with a passed L1 check is found,
-    each selected hit also gets its root file and entry.
+    events.csv from build_event_index.py with a passed L1 check is found
+    (--events-csv, else in --out-dir, else in its parent, the split folder),
+    each selected hit also gets its root file and entry. The index must be
+    of the dump's split and files, and its hits per event_id must equal the
+    dump's rows per event_id (check L1 for this dump); otherwise the script
+    stops.
 
-Outputs (in --out-dir, the run directory)
------------------------------------------
+Outputs (in --out-dir, the dump's analysis folder runs/<run>/<split>/epoch<NNN>)
+---------------------------------------------------------------------------------
 figures/gradient_histograms_overlay.{png,pdf}
 selections/<name>/selection.csv
 selections/<name>/selection_meta.json   criteria, stages, transform, colour scale
@@ -29,6 +35,8 @@ normalisation.
 
 cyan.jo, 2026-10-21 (restructured from the earlier analysis script)
 cyan.jo, Claude Sonnet 4.6, 2026-11-09 (per-event histograms)
+cyan.jo, Claude Opus5.5, 2026-12-07 (new Results/ layout: --dump-dir, index
+of the split folder, check L1 for this dump, split and epoch in the meta)
 """
 from __future__ import annotations
 
@@ -40,6 +48,9 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
+
+from results_layout import (check_hit_counts, find_event_index, index_problem,
+                            read_json, resolve_dump)
 
 # Utils (PlotUtils, ExternalFunctions) is put on PYTHONPATH by run_gradient_statistics.sh.
 try:
@@ -266,32 +277,52 @@ def track_top_hits(
     return wide.sort_values(stages[-1], ascending=False, key=lambda s: s.abs())
 
 
-def attach_event_index(selection: pd.DataFrame, events_csv: Path):
+def attach_event_index(selection: pd.DataFrame, events_csv: Path, event_ids, dump=None):
     """Add root file and entry per selected hit from build_event_index.py output.
 
     Returns (selection, info). Joins only if events_meta.json next to the
-    index reports check L1 as passed.
+    index reports check L1 as passed. The index may have been built with
+    another epoch of the same split, so it is checked against this dump:
+    same split and files (results_layout.index_problem) and the same hits
+    per event_id (event_ids = the event_id column of one stage CSV). A
+    mismatch stops the script: the index is of another split or file list.
     """
     if not events_csv.is_file():
         return selection, {"joined": False, "reason": f"{events_csv} not found"}
 
     meta_path = events_csv.with_name("events_meta.json")
-    l1_status = None
-    if meta_path.is_file():
-        with open(meta_path, encoding="utf-8") as handle:
-            l1_status = json.load(handle).get("checks", {}).get("L1", {}).get("status")
+    events_meta = read_json(meta_path)
+    l1_status = (events_meta or {}).get("checks", {}).get("L1", {}).get("status")
     if l1_status != "passed":
         return selection, {
             "joined": False,
             "reason": f"check L1 is {l1_status!r} in {meta_path}, not 'passed'",
         }
+    hint = ("Build the index of this dump's split (run_build_event_index.sh --dump-dir "
+            "<dump> --out-dir <runs>/<run>/<split>) or give the right one with --events-csv.")
+    problem = index_problem(events_meta, dump)
+    if problem is not None:
+        raise SystemExit(f"{events_csv}: {problem}. {hint}")
 
-    events = pd.read_csv(events_csv, usecols=["event_id"] + EVENT_INDEX_COLUMNS)
+    events = (pd.read_csv(events_csv, usecols=["event_id"] + EVENT_INDEX_COLUMNS)
+              .sort_values("event_id", ignore_index=True))
+    if not np.array_equal(events["event_id"].to_numpy(), np.arange(len(events))):
+        raise SystemExit(f"{events_csv}: event_id is not 0..n-1.")
+    n_events = (dump.meta or {}).get("n_events") if dump is not None else None
+    l1 = check_hit_counts(events["n_hits"].to_numpy(), event_ids, n_events)
+    if l1["status"] != "passed":
+        examples = l1.get("mismatched_event_ids")
+        raise SystemExit(f"{events_csv} does not describe this dump (check L1: "
+                         f"{l1['reason']}" + (f", e.g. event_ids {examples}" if examples else "")
+                         + "). " + hint)
+
     joined = selection.merge(events, on="event_id", how="left", validate="many_to_one")
     if joined["root_file"].isna().any():
         missing = sorted(joined.loc[joined["root_file"].isna(), "event_id"].unique())
         raise ValueError(f"event_ids missing from {events_csv}: {missing[:10]}")
-    return joined, {"joined": True, "path": str(events_csv)}
+    built = (events_meta or {}).get("evaluated_files") or {}
+    return joined, {"joined": True, "path": str(events_csv),
+                    "split": built.get("split"), "L1_this_dump": l1}
 
 
 def colour_scale(stage_frames: dict, log_scale: float) -> dict:
@@ -923,8 +954,10 @@ def plot_per_event_gradient_histograms(
 # Driver
 # -----------------------------------------------------------------------------
 def run(args):
-    stage_files = discover_stages(args.probe_dir, only=args.stages)
-    dump_meta = read_dump_meta(args.probe_dir)
+    dump = resolve_dump(args.dump_dir)
+    probe_dir = dump.grad_dir
+    print(f"Dump: {dump.per_hit} ({dump.label or 'no split recorded'})")
+    stage_files = discover_stages(probe_dir, only=args.stages)
     print("Stages:", ", ".join(f"{k} ({p.name})" for k, p in stage_files.items()))
 
     stage_frames = {}
@@ -938,7 +971,7 @@ def run(args):
     print(f"{len(first):,} hits in {n_events:,} events, identical across "
           f"{len(stage_frames)} stages.")
 
-    beta_file = find_dump_file(args.probe_dir, "beta.csv")
+    beta_file = dump.beta_file or find_dump_file(probe_dir, "beta.csv")
     beta_frame = None
     if beta_file is not None:
         beta_frame = read_probe_file(beta_file)
@@ -975,8 +1008,9 @@ def run(args):
             beta_frame.rename(columns={"value": "beta"}),
             on=["event_id", "hit_id"], how="left", validate="one_to_one",
         )
-    events_csv = args.events_csv or (args.out_dir / "events.csv")
-    selection, index_info = attach_event_index(selection, Path(events_csv))
+    events_csv = find_event_index(args.out_dir, args.events_csv)
+    selection, index_info = attach_event_index(
+        selection, events_csv, first["event_id"].to_numpy(), dump)
     if not index_info["joined"]:
         print(f"WARNING: no root file/entry in the selection: {index_info['reason']}")
 
@@ -987,7 +1021,7 @@ def run(args):
     meta = {
         "script": Path(__file__).name,
         "created": datetime.now().isoformat(timespec="seconds"),
-        "probe_dir": str(args.probe_dir),
+        "probe_dir": str(probe_dir),
         "stages": [
             {"key": s, "label": labels[s], "file": str(stage_files[s]),
              "n_rows": int(len(stage_frames[s]))}
@@ -1011,10 +1045,8 @@ def run(args):
         "colour_scale": colour_scale(stage_frames, args.log_scale),
         "event_index": index_info,
         "beta_file": str(beta_file) if beta_file is not None else None,
-        "dump": ({k: dump_meta.get(k) for k in
-                  ("_path", "checkpoint", "epoch", "val_loss_at_selection",
-                   "bn_frozen", "locations")}
-                 if dump_meta else None),
+        # Which dump (run, split, epoch): event_id is the position in its pass.
+        "dump": dump.provenance(),
     }
     with open(selection_dir / "selection_meta.json", "w", encoding="utf-8") as handle:
         json.dump(meta, handle, indent=2)
@@ -1054,12 +1086,18 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(
         description="Gradient distributions and hit selection for one probe run.",
     )
-    parser.add_argument("--probe-dir", required=True, type=Path,
-                        help="directory with one CSV per probe stage")
+    # One option under two names: the last one given wins, as for any option.
+    parser.add_argument("--dump-dir", "--probe-dir", dest="dump_dir", required=True,
+                        type=Path,
+                        help="per-hit dump: Results/eval/<split>/epoch<NNN>/per_hit, its "
+                             "grad/ folder or its epoch folder (older runs: any flat "
+                             "folder of stage CSVs)")
     parser.add_argument("--out-dir", required=True, type=Path,
-                        help="run directory on /ceph, e.g. /ceph/cjo/GradientProbe/runs/<run>")
+                        help="analysis folder of this dump on /ceph, e.g. "
+                             "/ceph/cjo/GradientProbe/runs/<run>/<split>/epoch<NNN>")
     parser.add_argument("--events-csv", type=Path, default=None,
-                        help="build_event_index.py output (default: <out-dir>/events.csv)")
+                        help="build_event_index.py output (default: <out-dir>/events.csv, "
+                             "else <out-dir>/../events.csv, the split folder's)")
     parser.add_argument("--top-n", type=int, default=20,
                         help="events taken per stage (default 20)")
     parser.add_argument("--min-stages", type=int, default=1,
@@ -1084,7 +1122,7 @@ def parse_args(argv=None):
         default=None,
         help="probe locations to analyse, e.g. post_initial prop_gn1 "
                 "prop_gn2 prop_gn3 prop_gn4 post_output_head "
-                "(default: every stage in --probe-dir)")
+                "(default: every stage of the dump)")
     return parser.parse_args(argv)
 
 
